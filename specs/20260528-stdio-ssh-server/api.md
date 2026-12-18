@@ -25,6 +25,8 @@ Other:
   --log-level <level>         error | warn | info | debug. Default: warn.
                               Logs go to stderr only.
   --shell <path>              Override $SHELL for exec/shell sessions.
+  --kill-on-disconnect        Signal the session process group on disconnect.
+                              Off by default.
   --version                   Print version and exit.
   --help                      Print this message and exit.
 
@@ -40,7 +42,13 @@ stdin/stdout exclusively.
 
 ## 2. Exit behavior
 
-- Process lifetime equals SSH transport lifetime.
+- `stdssh` exits when its SSH transport closes. Session commands can outlive it.
+- By default, closing a session closes its pipes or PTY master. Non-PTY
+  commands can read EOF on stdin and get a broken pipe on output. Closing the
+  PTY master lets the kernel deliver `SIGHUP` to the foreground process group.
+- With `--kill-on-disconnect`, `stdssh` also sends `SIGHUP` to the active
+  session process group and escalates to `SIGKILL` if the command has not
+  exited after two seconds. Explicit SSH signal requests work in both modes.
 - Clean client disconnect → exit 0.
 - Stdin EOF before handshake completes → exit 1 with a stderr log line.
 - Panic in any handler → log to stderr, exit 1 (no recover at the top — let
@@ -89,6 +97,7 @@ type Config struct {
     AllowSFTP       bool
     AllowForward    bool
     AllowAgentFwd   bool
+    KillOnDisconnect bool
 }
 
 // Run drives an SSH server session on the given net.Conn until either side

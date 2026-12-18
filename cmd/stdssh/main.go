@@ -37,19 +37,20 @@ func main() {
 
 func run() error {
 	var (
-		hostkeyPath     = flag.String("hostkey", "", "path to PEM private key; generated on first use if missing")
-		hostkeySeed     = flag.String("hostkey-seed", "", "derive a deterministic ed25519 hostkey from this seed")
-		shellPath       = flag.String("shell", "", "override $SHELL for exec/shell sessions")
-		logLevel        = flag.String("log-level", "warn", "log level: error|warn|info|debug")
-		noPTY           = flag.Bool("no-pty", false, "reject pty-req requests")
-		noSFTP          = flag.Bool("no-sftp", false, "reject the sftp subsystem")
-		noForward       = flag.Bool("no-forward", false, "reject direct-tcpip and tcpip-forward")
-		noAgentFwd      = flag.Bool("no-agent-forward", false, "reject SSH agent forwarding")
-		maxForwards     = flag.Int("max-forwards", 0, "maximum concurrent -R listeners (0 = unlimited)")
-		forwardAllowStr = flag.String("forward-allow", "", "comma-separated CIDRs for allowed -L destinations (default: all)")
-		forwardDenyStr  = flag.String("forward-deny", "", "comma-separated CIDRs to deny for -L destinations (takes precedence over allow)")
-		gatewayPorts    = flag.Bool("gateway-ports", false, "allow -R remote forwards to bind on non-loopback addresses (matches OpenSSH GatewayPorts)")
-		showVersion     = flag.Bool("version", false, "print version and exit")
+		hostkeyPath      = flag.String("hostkey", "", "path to PEM private key; generated on first use if missing")
+		hostkeySeed      = flag.String("hostkey-seed", "", "derive a deterministic ed25519 hostkey from this seed")
+		shellPath        = flag.String("shell", "", "override $SHELL for exec/shell sessions")
+		logLevel         = flag.String("log-level", "warn", "log level: error|warn|info|debug")
+		noPTY            = flag.Bool("no-pty", false, "reject pty-req requests")
+		noSFTP           = flag.Bool("no-sftp", false, "reject the sftp subsystem")
+		noForward        = flag.Bool("no-forward", false, "reject direct-tcpip and tcpip-forward")
+		noAgentFwd       = flag.Bool("no-agent-forward", false, "reject SSH agent forwarding")
+		maxForwards      = flag.Int("max-forwards", 0, "maximum concurrent -R listeners (0 = unlimited)")
+		forwardAllowStr  = flag.String("forward-allow", "", "comma-separated CIDRs for allowed -L destinations (default: all)")
+		forwardDenyStr   = flag.String("forward-deny", "", "comma-separated CIDRs to deny for -L destinations (takes precedence over allow)")
+		gatewayPorts     = flag.Bool("gateway-ports", false, "allow -R remote forwards to bind on non-loopback addresses (matches OpenSSH GatewayPorts)")
+		killOnDisconnect = flag.Bool("kill-on-disconnect", false, "SIGHUP (then SIGKILL) session process groups on disconnect instead of matching OpenSSH")
+		showVersion      = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "stdssh — SSH server over stdio (see specs/20260528-stdio-ssh-server)\n\n")
@@ -88,24 +89,26 @@ func run() error {
 	slog.SetDefault(logger)
 
 	cfg := server.Config{
-		HostKey:       signer,
-		Logger:        logger,
-		ServerVersion: "SSH-2.0-stdssh_" + version,
-		Shell:         *shellPath,
-		AllowPTY:      !*noPTY,
-		AllowSFTP:     !*noSFTP,
-		AllowForward:  !*noForward,
-		AllowAgentFwd: !*noAgentFwd,
-		MaxForwards:   *maxForwards,
-		ForwardAllow:  forwardAllow,
-		ForwardDeny:   forwardDeny,
-		GatewayPorts:  *gatewayPorts,
+		HostKey:          signer,
+		Logger:           logger,
+		ServerVersion:    "SSH-2.0-stdssh_" + version,
+		Shell:            *shellPath,
+		AllowPTY:         !*noPTY,
+		AllowSFTP:        !*noSFTP,
+		AllowForward:     !*noForward,
+		AllowAgentFwd:    !*noAgentFwd,
+		MaxForwards:      *maxForwards,
+		ForwardAllow:     forwardAllow,
+		ForwardDeny:      forwardDeny,
+		GatewayPorts:     *gatewayPorts,
+		KillOnDisconnect: *killOnDisconnect,
 	}
 
 	// Catch SIGHUP too: when stdssh runs as an ssh ProxyCommand, the ssh
 	// client sends SIGHUP to the ProxyCommand subprocess on disconnect. Go's
 	// default action terminates the process immediately, which would skip
-	// our session cleanup and orphan the remote process tree.
+	// our session cleanup (closing PTY/pipes/agent sockets, and signaling
+	// the session process group when --kill-on-disconnect is set).
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 

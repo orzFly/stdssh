@@ -30,12 +30,13 @@ import (
 const childGraceTimeout = 2 * time.Second
 
 type HandlerConfig struct {
-	Logger        *slog.Logger
-	Conn          *ssh.ServerConn // required when AllowAgentFwd is true
-	Shell         string          // override; empty = $SHELL or /bin/sh
-	AllowPTY      bool
-	AllowSFTP     bool
-	AllowAgentFwd bool
+	Logger           *slog.Logger
+	Conn             *ssh.ServerConn // required when AllowAgentFwd is true
+	Shell            string          // override; empty = $SHELL or /bin/sh
+	AllowPTY         bool
+	AllowSFTP        bool
+	AllowAgentFwd    bool
+	KillOnDisconnect bool // SIGHUP/SIGKILL session pgroup on disconnect; default matches OpenSSH
 }
 
 type Handler struct {
@@ -86,6 +87,11 @@ type sessionState struct {
 	started   bool
 	pty       *ptyRequest
 	ptyMaster *os.File
+
+	stdinPipe io.WriteCloser
+	outPipe   *os.File
+	errPipe   *os.File
+	ioWG      sync.WaitGroup
 
 	agentSock   string
 	agentCloser io.Closer
@@ -253,6 +259,10 @@ func (s *sessionState) startExec(command string) bool {
 // start launches the shell (or shell -c <command>) wired to the SSH channel.
 // extraArgs nil ⇒ login shell.
 func (s *sessionState) start(extraArgs []string) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
+
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
@@ -267,7 +277,27 @@ func (s *sessionState) start(extraArgs []string) bool {
 	shell := s.resolveShell()
 	base := filepath.Base(shell)
 
-	cmd := exec.CommandContext(s.ctx, shell)
+	var cmd *exec.Cmd
+	if s.h.cfg.KillOnDisconnect {
+		cmd = exec.CommandContext(s.ctx, shell)
+		// Default Cancel is Process.Kill (SIGKILL to the immediate pid), which
+		// races with cleanup() and orphans grandchildren — the pgroup is left
+		// intact because nothing signals it. Override to SIGHUP the whole pgroup
+		// instead; cleanup() still owns final escalation to SIGKILL via
+		// killChildGroup, but by then either path has already signaled the tree.
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return os.ErrProcessDone
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+		}
+	} else {
+		// Default matches OpenSSH: do not signal the remote process group on
+		// disconnect. Non-PTY children observe closed pipes (stdin EOF /
+		// stdout EPIPE); PTY children receive kernel SIGHUP when the PTY
+		// master closes.
+		cmd = exec.Command(shell)
+	}
 	// Match OpenSSH session.c argv conventions:
 	//   * login shell: argv[0] = "-<basename>" (the leading '-' is the
 	//     portable login-shell signal recognised by bash/zsh/dash/csh, more
@@ -279,17 +309,6 @@ func (s *sessionState) start(extraArgs []string) bool {
 		cmd.Args = []string{"-" + base}
 	} else {
 		cmd.Args = append([]string{base}, extraArgs...)
-	}
-	// Default Cancel is Process.Kill (SIGKILL to the immediate pid), which
-	// races with cleanup() and orphans grandchildren — the pgroup is left
-	// intact because nothing signals it. Override to SIGHUP the whole pgroup
-	// instead; cleanup() still owns final escalation to SIGKILL via
-	// killChildGroup, but by then either path has already signaled the tree.
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return os.ErrProcessDone
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
 	}
 
 	// Allocate the PTY before composing env so SSH_TTY can include the slave
@@ -354,25 +373,62 @@ func (s *sessionState) start(extraArgs []string) bool {
 		// Wait() closes the write end on process exit (so a pending write fails
 		// fast) and no longer waits on our copy, so exit propagates promptly.
 		// The goroutine itself unblocks when s.ch is closed just below.
+		// Own the output pipes so cleanup can interrupt reads on disconnect,
+		// and normal exits can drain both streams after cmd.Wait returns.
+		outR, outW, err := os.Pipe()
+		if err != nil {
+			s.log.Warn("exec stdout pipe failed", "shell", shell, "err", err)
+			return false
+		}
+		defer outW.Close()
+		errR, errW, err := os.Pipe()
+		if err != nil {
+			_ = outR.Close()
+			s.log.Warn("exec stderr pipe failed", "shell", shell, "err", err)
+			return false
+		}
+		defer errW.Close()
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
+			_ = outR.Close()
+			_ = errR.Close()
 			s.log.Warn("exec stdin pipe failed", "shell", shell, "err", err)
 			return false
 		}
-		cmd.Stdout = s.ch
-		cmd.Stderr = s.ch.Stderr()
-		// Put the child in its own process group so cleanup can kill any
-		// grandchildren it spawned (kill(-pgid, sig)). The PTY path already
-		// gets an isolated session/pgroup from creack/pty via Setsid.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Stdout = outW
+		cmd.Stderr = errW
+		// Put the child in its own session (sid == pgid == pid), matching
+		// OpenSSH do_exec_no_pty's setsid(). This isolates it from stdssh's
+		// own session and process group while still letting forwardSignal
+		// and killChildGroup target the session tree with kill(-pid, sig).
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
-			_ = stdin.Close()
+			_ = outR.Close()
+			_ = errR.Close()
 			s.log.Warn("exec start failed", "shell", shell, "err", err)
 			return false
 		}
+
+		s.mu.Lock()
+		s.stdinPipe = stdin
+		s.outPipe = outR
+		s.errPipe = errR
+		s.mu.Unlock()
+
 		go func() {
 			_, _ = io.Copy(stdin, s.ch)
 			_ = stdin.Close()
+		}()
+		s.ioWG.Add(2)
+		go func() {
+			defer s.ioWG.Done()
+			_, _ = io.Copy(s.ch, outR)
+			_ = outR.Close()
+		}()
+		go func() {
+			defer s.ioWG.Done()
+			_, _ = io.Copy(s.ch.Stderr(), errR)
+			_ = errR.Close()
 		}()
 	}
 
@@ -385,6 +441,7 @@ func (s *sessionState) start(extraArgs []string) bool {
 
 func (s *sessionState) waitAndExit(cmd *exec.Cmd) {
 	err := cmd.Wait()
+	s.ioWG.Wait()
 	if sig, signum, ok := signalInfo(cmd); ok {
 		if name, ok := osSignalToSSH(sig); ok {
 			s.log.Debug("child killed", "signal", name, "err", err)
@@ -421,10 +478,9 @@ func (s *sessionState) forwardSignal(name string) {
 		return
 	}
 	// Signal the whole session pgroup, matching OpenSSH (session.c killpg).
-	// Both start paths arrange pgid == child.Pid (PTY: Setsid; non-PTY: Setpgid),
-	// so kill(-pid, sig) reaches the shell *and* its descendants (e.g. a
-	// background `sleep` still under the same session) without escaping into
-	// stdssh's own process group.
+	// Both start paths arrange pgid == child.Pid via Setsid, so kill(-pid, sig)
+	// reaches the shell *and* its descendants (e.g. a background `sleep` still
+	// under the same session) without escaping into stdssh's own process group.
 	_ = syscall.Kill(-cmd.Process.Pid, sig)
 }
 
@@ -432,11 +488,30 @@ func (s *sessionState) cleanup() {
 	s.mu.Lock()
 	cmd := s.cmd
 	master := s.ptyMaster
+	s.ptyMaster = nil
+	stdinPipe := s.stdinPipe
+	s.stdinPipe = nil
+	outPipe := s.outPipe
+	s.outPipe = nil
+	errPipe := s.errPipe
+	s.errPipe = nil
 	agentCloser := s.agentCloser
 	s.agentCloser = nil
 	s.mu.Unlock()
 
-	killChildGroup(s.log, cmd, s.closed, childGraceTimeout)
+	// Close session I/O handles first so non-PTY children immediately observe
+	// stdin EOF and stdout/stderr EPIPE, PTY children receive kernel SIGHUP
+	// from the controlling tty hangup, and output copy goroutines unblock
+	// before any optional killChildGroup wait.
+	if stdinPipe != nil {
+		_ = stdinPipe.Close()
+	}
+	if outPipe != nil {
+		_ = outPipe.Close()
+	}
+	if errPipe != nil {
+		_ = errPipe.Close()
+	}
 	if master != nil {
 		_ = master.Close()
 	}
@@ -444,6 +519,10 @@ func (s *sessionState) cleanup() {
 		_ = agentCloser.Close()
 	}
 	_ = s.ch.Close()
+
+	if s.h.cfg.KillOnDisconnect {
+		killChildGroup(s.log, cmd, s.closed, childGraceTimeout)
+	}
 }
 
 // killChildGroup tears down a running session child. If the child is already
@@ -451,9 +530,9 @@ func (s *sessionState) cleanup() {
 // group, waits up to grace for the child to exit, and escalates to SIGKILL.
 // Returns only when the child has been reaped.
 //
-// Both session start paths arrange for pgid == child.Pid (PTY: Setsid via
-// creack/pty; non-PTY: Setpgid above), so kill(-pid, …) targets only this
-// session's tree — not the stdssh server's own process group.
+// Both session start paths arrange for pgid == child.Pid via Setsid, so
+// kill(-pid, …) targets only this session's tree — not the stdssh server's own
+// process group.
 func killChildGroup(log *slog.Logger, cmd *exec.Cmd, closed <-chan struct{}, grace time.Duration) {
 	if cmd == nil || cmd.Process == nil {
 		return
