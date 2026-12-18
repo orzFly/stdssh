@@ -20,15 +20,16 @@ type Config struct {
 	Logger        *slog.Logger
 	ServerVersion string // e.g. "SSH-2.0-stdssh_0.1.0"
 
-	Shell         string
-	AllowPTY      bool
-	AllowSFTP     bool
-	AllowForward  bool
-	AllowAgentFwd bool
-	MaxForwards   int          // max concurrent -R listeners; 0 = unlimited
-	ForwardAllow  []*net.IPNet // allowed -L destination CIDRs; nil = all
-	ForwardDeny   []*net.IPNet // denied -L destination CIDRs; deny wins over allow
-	GatewayPorts  bool         // allow -R bind on non-loopback; OpenSSH default is false
+	Shell            string
+	AllowPTY         bool
+	AllowSFTP        bool
+	AllowForward     bool
+	AllowAgentFwd    bool
+	MaxForwards      int          // max concurrent -R listeners; 0 = unlimited
+	ForwardAllow     []*net.IPNet // allowed -L destination CIDRs; nil = all
+	ForwardDeny      []*net.IPNet // denied -L destination CIDRs; deny wins over allow
+	GatewayPorts     bool         // allow -R bind on non-loopback; OpenSSH default is false
+	KillOnDisconnect bool         // SIGHUP/SIGKILL session pgroup on disconnect; default matches OpenSSH
 }
 
 // Run drives an SSH server session on conn until either side closes.
@@ -56,19 +57,19 @@ func Run(ctx context.Context, conn net.Conn, cfg Config) error {
 		"client_version", string(srvConn.ClientVersion()))
 
 	// Per-connection context: cancelled when the SSH transport closes (or the
-	// root context does). Session goroutines observe this through their exec
-	// children so a remote disconnect actually tears the children down,
-	// rather than leaving them running indefinitely.
+	// root context does) so forwarding, SFTP, and optional --kill-on-disconnect
+	// session cleanup observe transport teardown promptly.
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
 
 	sessHandler := session.NewHandler(session.HandlerConfig{
-		Logger:        cfg.Logger,
-		Conn:          srvConn,
-		Shell:         cfg.Shell,
-		AllowPTY:      cfg.AllowPTY,
-		AllowSFTP:     cfg.AllowSFTP,
-		AllowAgentFwd: cfg.AllowAgentFwd,
+		Logger:           cfg.Logger,
+		Conn:             srvConn,
+		Shell:            cfg.Shell,
+		AllowPTY:         cfg.AllowPTY,
+		AllowSFTP:        cfg.AllowSFTP,
+		AllowAgentFwd:    cfg.AllowAgentFwd,
+		KillOnDisconnect: cfg.KillOnDisconnect,
 	})
 
 	var fwdMgr *forward.Manager

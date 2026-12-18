@@ -40,6 +40,7 @@ ssh -o ProxyCommand="./stdssh --hostkey ./dev_hostkey" fake@fake
 | `--forward-allow <CIDRs>` | Comma-separated CIDRs for allowed `-L` destinations (default: all). |
 | `--forward-deny <CIDRs>` | Comma-separated CIDRs to deny for `-L` destinations (takes precedence over allow). |
 | `--gateway-ports` | Allow `-R` remote forwards to bind non-loopback addresses (matches OpenSSH `GatewayPorts`). Default binds to loopback only. |
+| `--kill-on-disconnect` | Send `SIGHUP` (then `SIGKILL` after a short grace period) to session process groups on disconnect. Default matches OpenSSH (close pipes / PTY master only, preserving detached background processes). |
 | `--no-agent-forward` | Reject `auth-agent-req@openssh.com`. |
 | `--version` | Print version and exit. |
 
